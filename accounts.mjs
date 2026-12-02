@@ -4,6 +4,9 @@ import { mkdir, open, readFile, realpath, rename, rm } from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import {
+  decryptLinuxRecord, encryptLinuxRecord, loadLinuxKey, prepareLinuxDirectory, readPrivateFile, syncDirectory,
+} from './linux-store.mjs';
 
 const aliasPattern = /^[\p{L}\p{N}_-][\p{L}\p{N}._-]{0,63}$/u;
 
@@ -40,14 +43,16 @@ function sameIdentity(left, right) {
   return left.appId === right.appId && left.openId === right.openId;
 }
 
-// Windows releases this first-instance named pipe when its owning process exits,
-// including when it dies during a refresh. No data travels over the pipe.
+// A Windows first-instance named pipe or a Linux abstract Unix socket is released
+// when its owner exits, even if it crashes mid-refresh. No data travels over it.
 async function withLock(directory, action) {
-  if (process.platform !== 'win32') throw new Error('本地账号库需要 Windows 当前用户的 DPAPI。');
-  await mkdir(directory, { recursive: true });
-  const canonical = (await realpath(directory)).toLowerCase();
-  const id = createHash('sha256').update(canonical).digest('hex');
-  const lockName = '\\\\.\\pipe\\doubao-proxy-accounts-' + id;
+  const linux = process.platform === 'linux';
+  if (linux) await prepareLinuxDirectory(directory);
+  else if (process.platform === 'win32') await mkdir(directory, { recursive: true });
+  else throw new Error('本地账号库存储支持 Linux 和 Windows。');
+  const canonical = await realpath(directory);
+  const id = createHash('sha256').update(linux ? canonical : canonical.toLowerCase()).digest('hex');
+  const lockName = (linux ? '\0' : '\\\\.\\pipe\\') + 'doubao-proxy-accounts-' + id;
   const deadline = Date.now() + 120_000;
   for (;;) {
     const lock = net.createServer((socket) => socket.destroy());
@@ -109,15 +114,19 @@ function dpapi(protect, input) {
   });
 }
 
-export function createAccounts(root) {
+export function createAccounts(root, directory = path.join(root, '.local')) {
   if (!path.isAbsolute(root)) throw new Error('账号库需要项目的绝对路径。');
-  const directory = path.join(root, '.local');
+  if (!path.isAbsolute(directory)) throw new Error('账号库存储目录需要绝对路径。');
+  const linux = process.platform === 'linux';
   const filename = path.join(directory, 'accounts.json');
 
   async function read() {
     let text;
     try {
-      text = await readFile(filename, 'utf8');
+      if (linux) {
+        await prepareLinuxDirectory(directory);
+        text = await readPrivateFile(filename, 'utf8');
+      } else text = await readFile(filename, 'utf8');
     } catch (error) {
       if (error.code === 'ENOENT') return { version: 1, active: null, accounts: [] };
       throw error;
@@ -143,6 +152,7 @@ export function createAccounts(root) {
         await file.sync();
       } finally { await file.close(); }
       await rename(temporary, filename);
+      if (linux) await syncDirectory(directory);
     } finally { await rm(temporary, { force: true }); }
   }
 
@@ -154,8 +164,17 @@ export function createAccounts(root) {
     return entry;
   }
 
+  async function pack(alias, value, allowKeyCreation) {
+    const text = JSON.stringify(value);
+    if (!linux) return dpapi(true, text);
+    const key = await loadLinuxKey(directory, allowKeyCreation);
+    return encryptLinuxRecord(key, alias, text);
+  }
+
   async function unpack(entry) {
-    const text = await dpapi(false, entry.sealed);
+    const text = linux
+      ? decryptLinuxRecord(await loadLinuxKey(directory, false), entry.alias, entry.sealed)
+      : await dpapi(false, entry.sealed);
     let value;
     try { value = JSON.parse(text); } catch { throw new Error('已解密的账号记录格式无效。'); }
     return { ...credentialsOnly(value), alias: entry.alias };
@@ -192,7 +211,7 @@ export function createAccounts(root) {
         const entry = state.accounts.find((a) => a.alias === alias);
         const current = entry ? await unpack(entry) : null;
         await verifyIdentity(state.accounts, entry, current, replacement);
-        const sealed = await dpapi(true, JSON.stringify(replacement));
+        const sealed = await pack(alias, replacement, state.accounts.length === 0);
         if (entry) entry.sealed = sealed;
         else state.accounts.push({ alias, sealed });
         state.active ??= alias;
@@ -226,7 +245,7 @@ export function createAccounts(root) {
         if (refreshed == null) return current;
         const credentials = credentialsOnly(refreshed);
         await verifyIdentity(state.accounts, entry, current, credentials);
-        entry.sealed = await dpapi(true, JSON.stringify(credentials));
+        entry.sealed = await pack(entry.alias, credentials, false);
         await write(state);
         return { ...credentials, alias: entry.alias };
       });

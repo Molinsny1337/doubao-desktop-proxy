@@ -27,8 +27,10 @@ test('browser callback checks state, exchanges S256 PKCE and stores only normali
   const shown = new Promise(resolve => { showUrl = resolve; });
   let saved;
   let authorize;
+  let browserLaunches = 0;
   const login = loginAccount({
-    env: {...env, DOUBAO_REDIRECT_URI: redirect}, onAuthorize: showUrl, launchBrowser: async () => {},
+    platform: 'linux', env: {...env, DOUBAO_REDIRECT_URI: redirect}, onAuthorize: showUrl,
+    launchBrowser: async () => { ++browserLaunches; },
     timeoutMs: 4000, onCredentials: value => { saved = value; },
     fetchImpl: async (url, options) => {
       assert.equal(options.redirect, 'error');
@@ -52,18 +54,45 @@ test('browser callback checks state, exchanges S256 PKCE and stores only normali
   assert.equal(authorize.origin + authorize.pathname, 'https://accounts.doubao.com/open-apis/authen/v1/authorize');
   assert.ok(!authorize.href.includes(env.DOUBAO_APP_SECRET));
   assert.equal(authorize.searchParams.get('code_challenge_method'), 'S256');
+  assert.equal(authorize.searchParams.get('redirect_uri'), redirect);
   assert.equal(authorize.searchParams.get('scope'), scope);
   assert.equal((await fetch(redirect + '?code=bad&state=bad')).status, 400);
   const callback = new URL(redirect);
   callback.search = new URLSearchParams({code: 'test-code', state: authorize.searchParams.get('state')});
   assert.equal((await fetch(callback)).status, 200);
   const credentials = await login;
+  assert.equal(browserLaunches, 0);
   assert.deepEqual(credentials, saved);
   assert.equal(saved.openId, 'test-open-id');
   assert.equal(saved.appId, env.DOUBAO_APP_ID);
   assert.equal(saved.refreshToken, tokenData.refresh_token);
   assert.ok(saved.expiresAt > Date.now());
   assert.ok(!('email' in saved));
+});
+
+test('manual mode skips launching even with a display; Windows, X11 and Wayland retain automatic launch', async () => {
+  for (const [platform, environment, expected] of [
+    ['linux', {DISPLAY: ':0', DOUBAO_NO_BROWSER: '1'}, 0],
+    ['linux', {DISPLAY: ':1'}, 1],
+    ['linux', {WAYLAND_DISPLAY: 'wayland-0'}, 1],
+    ['win32', {}, 1],
+    ['win32', {DOUBAO_NO_BROWSER: '1'}, 0],
+  ]) {
+    const redirect = await localCallback();
+    let show;
+    const shown = new Promise(resolve => { show = resolve; });
+    const launches = [];
+    const result = loginAccount({platform, env: {...env, ...environment, DOUBAO_REDIRECT_URI: redirect},
+      launchBrowser: async url => { launches.push(url); }, onAuthorize: show, timeoutMs: 4000});
+    const denied = assert.rejects(result, /授权被拒绝/);
+    const authorize = new URL(await shown);
+    const callback = new URL(authorize.searchParams.get('redirect_uri'));
+    assert.equal(callback.href, redirect);
+    callback.search = new URLSearchParams({error: 'access_denied', state: authorize.searchParams.get('state')});
+    assert.equal((await fetch(callback)).status, 400);
+    await denied;
+    assert.deepEqual(launches, expected ? [authorize.href] : []);
+  }
 });
 
 test('cancellation cannot exchange or save credentials', async () => {

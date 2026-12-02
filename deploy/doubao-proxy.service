@@ -1,0 +1,24 @@
+[Unit]
+Description=Doubao Work API proxy
+After=network.target
+
+[Service]
+Type=exec
+User=doubao-proxy
+Group=doubao-proxy
+WorkingDirectory=/opt/doubao-desktop-proxy
+ExecStart=/usr/bin/node /opt/doubao-desktop-proxy/app.mjs pool
+EnvironmentFile=/etc/doubao-proxy.env
+Environment=DOUBAO_STATE_DIR=/var/lib/doubao-proxy
+StateDirectory=doubao-proxy
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

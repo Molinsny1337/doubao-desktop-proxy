@@ -1,16 +1,41 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ApiError, createProxy } from './proxy.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const exe = path.join(root, 'desktop', 'bridge.exe');
-const stateDir = path.join(root, '.local');
-const keyFile = path.join(stateDir, 'client-key.txt');
+function storageDirectory() {
+  const configured = process.env.DOUBAO_STATE_DIR;
+  if (configured) {
+    if (!path.isAbsolute(configured)) throw new Error('DOUBAO_STATE_DIR 需要是绝对路径。');
+    return configured;
+  }
+  if (process.platform !== 'linux') return path.join(root, '.local');
+  const xdg = process.env.XDG_STATE_HOME;
+  const base = xdg && path.isAbsolute(xdg) ? xdg : path.join(homedir(), '.local', 'state');
+  return path.join(base, 'doubao-desktop-proxy');
+}
 
-function readKey() {
+async function readKey(stateDir) {
+  const keyFile = path.join(stateDir, 'client-key.txt');
+  if (process.platform === 'linux') {
+    const { prepareLinuxDirectory, publishPrivateFile, readPrivateFile } = await import('./linux-store.mjs');
+    await prepareLinuxDirectory(stateDir);
+    let key;
+    try { key = await readPrivateFile(keyFile, 'utf8'); }
+    catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      await publishPrivateFile(stateDir, 'client-key.txt', 'db-' + randomBytes(32).toString('base64url') + '\n');
+      key = await readPrivateFile(keyFile, 'utf8');
+    }
+    if (!key.trim()) throw new Error('本地密钥文件为空：' + keyFile);
+    return key.trim();
+  }
   mkdirSync(stateDir, { recursive: true });
   if (!existsSync(keyFile)) {
     try {
@@ -83,9 +108,9 @@ function askWindow(prompt, label) {
   });
 }
 
-async function accountCommand(args) {
+async function accountCommand(args, stateDir) {
   const { createAccounts, validateAccountAlias } = await import('./accounts.mjs');
-  const accounts = createAccounts(root);
+  const accounts = createAccounts(root, stateDir);
   const [action, alias] = args;
   if (action === 'list' && args.length === 1) {
     const entries = await accounts.list();
@@ -110,9 +135,11 @@ async function accountCommand(args) {
 }
 
 async function main() {
-  const command = process.argv[2] ?? 'start';
-  if (command === 'key') { console.log(readKey()); return; }
-  if (command === 'account') return accountCommand(process.argv.slice(3));
+  const requested = process.argv[2] ?? 'start';
+  const command = requested === 'start' && process.platform === 'linux' ? 'pool' : requested;
+  const stateDir = storageDirectory();
+  if (command === 'key') { console.log(await readKey(stateDir)); return; }
+  if (command === 'account') return accountCommand(process.argv.slice(3), stateDir);
   if (!['start', 'pool', 'status', 'autobind', 'calibrate'].includes(command)) throw new Error('支持的命令为 start、pool、account、autobind、calibrate、status、key。');
   if (command !== 'pool') ensureBridge();
   if (command !== 'start' && command !== 'pool') {
@@ -123,20 +150,23 @@ async function main() {
   }
   const port = Number(process.env.DOUBAO_PROXY_PORT ?? (command === 'pool' ? 47833 : 47831));
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('DOUBAO_PROXY_PORT 需要是 1 到 65535 的整数。');
-  const options = { proxyKey: readKey() };
+  const host = command === 'pool' ? (process.env.DOUBAO_PROXY_HOST ?? '127.0.0.1') : '127.0.0.1';
+  const family = isIP(host);
+  if (!family) throw new Error('DOUBAO_PROXY_HOST 需要是一个 IPv4 或 IPv6 监听地址。');
+  const options = { proxyKey: await readKey(stateDir) };
   if (command === 'pool') {
     const { createAccounts } = await import('./accounts.mjs');
     const { createPoolBackend } = await import('./pool.mjs');
-    options.accountBackend = createPoolBackend(createAccounts(root));
+    options.accountBackend = createPoolBackend(createAccounts(root, stateDir));
   } else {
     options.ask = desktopAdapter();
   }
   const server = createProxy(options);
   server.once('error', (err) => { console.error(err.message); process.exitCode = 1; });
-  server.listen(port, '127.0.0.1', () => {
-    console.log('Base URL   http://127.0.0.1:' + port + '/v1');
+  server.listen(port, host, () => {
+    console.log('Base URL   http://' + (family === 6 ? '[' + host + ']' : host) + ':' + port + '/v1');
     console.log('模型列表   GET /v1/models');
-    console.log('本机密钥   ' + keyFile);
+    console.log('本机密钥   ' + path.join(stateDir, 'client-key.txt'));
     console.log(command === 'pool' ? '查看账号   node app.mjs account list' : '查看绑定   node app.mjs status');
   });
 }

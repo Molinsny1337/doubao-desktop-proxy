@@ -1,0 +1,40 @@
+name: Linux server
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Run tests on Linux
+        run: node --test
+      - name: Start and restart the service as its dedicated user
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'sudo journalctl -u doubao-proxy --no-pager -n 25' ERR
+          sudo useradd --system --user-group --no-create-home --home-dir /var/lib/doubao-proxy doubao-proxy
+          sudo install -d /opt/doubao-desktop-proxy
+          sudo install -m 0644 ./*.mjs /opt/doubao-desktop-proxy/
+          sudo install -m 0600 /dev/null /etc/doubao-proxy.env
+          sudo install -m 0644 deploy/doubao-proxy.service /etc/systemd/system/
+          # Use the same Node 22 binary as the tests on this disposable runner.
+          if ! [[ /usr/bin/node -ef "$(command -v node)" ]]; then
+            sudo ln -sfT "$(command -v node)" /usr/bin/node
+          fi
+          sudo systemd-analyze verify /etc/systemd/system/doubao-proxy.service
+          sudo systemctl daemon-reload
+          sudo systemctl start doubao-proxy
+          url=http://127.0.0.1:47833/v1/models
+          curl --retry 6 --retry-connrefused -sS "$url" | jq -e '.error.code == "invalid_api_key"'
+          key=$(sudo -u doubao-proxy env DOUBAO_STATE_DIR=/var/lib/doubao-proxy node /opt/doubao-desktop-proxy/app.mjs key)
+          sudo systemctl restart doubao-proxy
+          curl --retry 6 --retry-connrefused -sS -H "Authorization: Bearer $key" "$url" | jq -e '.error.code == "no_accounts"'
+          sudo systemctl is-active doubao-proxy

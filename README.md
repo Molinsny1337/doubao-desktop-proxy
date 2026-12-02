@@ -1,13 +1,37 @@
-# 豆包桌面对话反向代理
+# 豆包工作反向代理
 
-在 Windows 上为 OpenAI Chat Completions 客户端提供豆包工作接口。项目使用 Node.js 22+，运行时只依赖 Node 标准库和 Windows 自带组件。
+为 OpenAI Chat Completions 客户端提供豆包工作接口。Linux 服务器通过官方 OAuth 账号池运行，无需图形桌面；Windows 同时支持账号池与已登录的豆包桌面客户端。需要 Node.js 22 或更新版本。
 
 | 模式 | 启动命令 | 默认 Base URL | 账号与会话 |
 | --- | --- | --- | --- |
-| 桌面 | `node app.mjs start` | `http://127.0.0.1:47831/v1` | 使用绑定的豆包工作版窗口，续聊同一个会话 |
+| Windows 桌面 | `node app.mjs start` | `http://127.0.0.1:47831/v1` | 使用绑定的豆包工作版窗口，续聊同一个会话 |
 | 账号池 | `node app.mjs pool` | `http://127.0.0.1:47833/v1` | 通过官方 OAuth 登录，每次请求在选定账号下创建工作会话 |
 
-两个模式都使用 `node app.mjs key` 显示的本地代理密钥。首次调用该命令会生成密钥，每个项目目录单独保存一份。在客户端中选择 **OpenAI 兼容 / Chat Completions**。用 `DOUBAO_PROXY_PORT` 可覆盖监听端口。
+两个模式都使用 `node app.mjs key` 显示的代理密钥，首次运行时自动生成。在客户端中选择 **OpenAI 兼容 / Chat Completions**。用 `DOUBAO_PROXY_PORT` 可覆盖监听端口。
+
+## Linux 服务器
+
+长期部署可按 [systemd 部署说明](deploy/README.md) 安装服务，配置开机启动、账号登录和 SSH 端口转发。单用户前台运行也可以直接使用以下命令。
+
+1. 在豆包开放平台登记下文所列权限和回调地址。
+2. 在自己的电脑打开 SSH 会话，把 `user@server` 换成服务器地址。
+
+```sh
+ssh -o ExitOnForwardFailure=yes -L 47833:127.0.0.1:47833 -L 47834:127.0.0.1:47834 user@server
+```
+
+3. 在该远端会话中进入项目目录并运行下列命令（Bash）。用本机浏览器打开终端显示的官方授权链接。完成回调后，`node app.mjs` 会启动账号池。
+
+```bash
+read -rp 'App ID: ' DOUBAO_APP_ID
+read -rsp 'App Secret: ' DOUBAO_APP_SECRET; echo
+export DOUBAO_APP_ID DOUBAO_APP_SECRET DOUBAO_NO_BROWSER=1
+node app.mjs account login work
+node app.mjs key
+node app.mjs
+```
+
+保持 SSH 连接，在自己电脑上的客户端填写 `http://127.0.0.1:47833/v1` 和上一步显示的密钥。账号池默认只监听回环地址。需要在内网监听其他接口时，可设置 `DOUBAO_PROXY_HOST` 为服务器的 IPv4 或 IPv6 地址；通过公网使用时，在代理前配置 HTTPS。
 
 ## 登录账号并加入账号池
 
@@ -27,7 +51,9 @@ node app.mjs pool
 
 首个账号会成为默认账号，列表里的 `*` 标出当前默认项。已运行的账号池会在下一次请求时读取最新选择。指定单次请求的账号，可在模型查询和对话请求上都带 `X-Doubao-Account: personal`。中文别名在请求头中用 `encodeURIComponent` 编码。账号由调用方选择；上游限流或拒绝授权时，客户端会收到对应错误。
 
-凭据经 Windows DPAPI 按当前 Windows 用户加密，保存在 `.local/accounts.json`。再次运行同一别名的登录命令可为该账号续期。使用 `node app.mjs account remove personal` 移除本机保存的凭据。若需撤销已有授权，请同时在豆包账号的授权管理中操作。关闭离线访问时可设置 `DOUBAO_OFFLINE_ACCESS=0`，访问令牌到期后需再次登录。刷新令牌需要在服务启动环境中保留对应应用的 App ID 和 App Secret。
+Windows 通过 DPAPI 加密凭据，默认保存在项目的 `.local` 目录。Linux 通过 AES-256-GCM 加密凭据，使用 `$XDG_STATE_HOME/doubao-desktop-proxy`，未设置 XDG 路径时使用 `~/.local/state/doubao-desktop-proxy`。Linux 目录权限为 `0700`，账号库、加密密钥和代理密钥为 `0600`。备份请同时保存 `accounts.json`、`accounts.key` 和 `client-key.txt`，并保护整个备份。设置绝对路径 `DOUBAO_STATE_DIR` 可为 CLI 和服务指定同一个专用状态目录。
+
+再次运行同一别名的登录命令可为该账号续期。使用 `node app.mjs account remove personal` 移除本机保存的凭据。若需撤销已有授权，请同时在豆包账号的授权管理中操作。关闭离线访问时可设置 `DOUBAO_OFFLINE_ACCESS=0`，访问令牌到期后需再次登录。刷新令牌需要在服务启动环境中保留对应应用的 App ID 和 App Secret。
 
 在另一个 PowerShell 7 终端查看指定账号的真实模型 ID：
 

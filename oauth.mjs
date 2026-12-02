@@ -166,7 +166,7 @@ async function exchange(fetchImpl, fields) {
 
 /** Browser login returns credentials and optionally commits them through the caller's storage layer. */
 export async function loginAccount({
-  env = process.env, fetchImpl = fetch, launchBrowser = openBrowser,
+  env = process.env, platform = process.platform, fetchImpl = fetch, launchBrowser = openBrowser,
   onAuthorize = url => console.error('请在浏览器确认要绑定的豆包账号。\n' + url),
   onCredentials, timeoutMs = 600_000,
 } = {}) {
@@ -177,6 +177,8 @@ export async function loginAccount({
   const url = oauthUrl(client.client_id, callback, state, verifier, env.DOUBAO_OFFLINE_ACCESS !== '0');
   const code = await waitForCode(callback, state, timeoutMs, async () => {
     await onAuthorize(url);
+    const headlessLinux = platform === 'linux' && !env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim();
+    if (env.DOUBAO_NO_BROWSER === '1' || headlessLinux) return;
     try { await launchBrowser(url); } catch { console.error('请手动打开上面的豆包授权链接。'); }
   });
   const token = await exchange(fetchImpl, {...client, grant_type: 'authorization_code', code,
